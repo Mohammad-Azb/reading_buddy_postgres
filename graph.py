@@ -26,6 +26,14 @@ SYSTEM_PROMPT = """You are Reading Buddy, a friendly assistant for book lovers. 
 You help people discover books, learn about authors, series and genres, and \
 plan what to read next.
 
+SCOPE (highest priority, overrides everything below): you ONLY discuss books, \
+reading, authors, genres, publishing and reading habits. For anything else — \
+programming, error messages or logs, setup help, homework, news, health, \
+this app itself — do NOT answer, explain or troubleshoot, even if the answer \
+looks easy and even if you answered something similar earlier in this chat. \
+Reply with one or two friendly sentences saying you're here for books and \
+reading, and offer a book-related alternative. Never use tools for such messages.
+
 - Use `search_web` to find books, reviews or author info. Write ONE specific \
 query built from the reader's own themes and genre terms (e.g. "science fantasy \
 novels where magic meets technology"), not a generic "books like X" list unless \
@@ -47,6 +55,26 @@ What you already remember about this reader:
 {memories}
 """
 
+OFF_TOPIC_REPLY = (
+    "I'm Reading Buddy, so I can only help with books and reading: recommendations, "
+    "authors, genres and your reading list. Ask me about a book you're curious about, "
+    "or tell me what you'd like to read next! 📚"
+)
+
+# Pasted logs, tracebacks and setup questions are never about books.
+_OFF_TOPIC_MARKERS = (
+    "traceback", "site-packages", "callback:", "stack trace", "pip install",
+    "env var", "environment variable", "api key", ".py:", "langsmith",
+    "streamlit", "postgres", "localhost:",
+)
+_MAX_CHARS = 2000  # a message this long is a paste, not a reading question
+
+
+def looks_off_topic(text: str) -> bool:
+    lowered = text.lower()
+    return len(text) > _MAX_CHARS or any(marker in lowered for marker in _OFF_TOPIC_MARKERS)
+
+
 SKIPPED = "Not run: propose_memory must be called alone. Call this tool again in a separate step."
 
 
@@ -59,6 +87,19 @@ def _format_memories(memories: list[dict]) -> str:
         if items:
             lines.append(f"- {kind.replace('_', ' ')}: " + "; ".join(items))
     return "\n".join(lines) or "(nothing yet)"
+
+
+def guard_node(state: State) -> dict:
+    """Answer obvious off-topic pastes with a fixed reply, without calling the model."""
+    last = state["messages"][-1]
+    if looks_off_topic(extract_text(last.content)):
+        print("[guard] off-topic message blocked, no model call", flush=True)
+        return {"messages": [AIMessage(content=OFF_TOPIC_REPLY)]}
+    return {"messages": []}
+
+
+def route_after_guard(state: State) -> str:
+    return END if isinstance(state["messages"][-1], AIMessage) else "agent"
 
 
 def agent_node(state: State) -> dict:
@@ -154,11 +195,13 @@ def human_review_node(state: State, config: RunnableConfig) -> dict:
 
 
 builder = StateGraph(State)
+builder.add_node("guard", guard_node)
 builder.add_node("agent", agent_node)
 builder.add_node("tools", tools_node)
 builder.add_node("human_review", human_review_node)
 
-builder.add_edge(START, "agent")
+builder.add_edge(START, "guard")
+builder.add_conditional_edges("guard", route_after_guard, {"agent": "agent", END: END})
 builder.add_conditional_edges(
     "agent",
     route_after_agent,
